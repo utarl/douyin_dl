@@ -32,6 +32,7 @@
 """
 
 import argparse
+import http.client
 import json
 import os
 import re
@@ -214,32 +215,88 @@ def safe_filename(name, suffix=".mp4"):
     return name[:100] + suffix
 
 
+READ_TIMEOUT = 60  # 单次socket读超时（秒）
+MAX_ATTEMPTS = 300  # 断线重连最大次数（超长视频CDN会频繁掐断连接）
+
+
 def download(url, out_path, opener, expected=None):
-    """流式下载，打印进度。"""
-    req = urllib.request.Request(url, headers={
-        "User-Agent": MOBILE_UA, "Referer": REFERER, "Accept-Encoding": "identity"})
-    with opener.open(req, timeout=TIMEOUT) as resp, open(out_path, "wb") as f:
-        total = int(resp.headers.get("Content-Length") or 0) or expected or 0
-        downloaded = 0
-        chunk = 1024 * 256
-        last_print = 0.0
-        while True:
-            data = resp.read(chunk)
-            if not data:
-                break
-            f.write(data)
-            downloaded += len(data)
-            now = time.time()
-            if now - last_print > 2 and total:
-                pct = downloaded * 100 / total
-                print(f"\r  下载中 {downloaded/1e6:.1f} MB / {total/1e6:.1f} MB ({pct:.0f}%)",
-                      end="", flush=True)
-                last_print = now
-        if total:
-            print(f"\r  完成 {downloaded/1e6:.1f} MB / {total/1e6:.1f} MB (100%)      ")
-        else:
-            print(f"\r  完成 {downloaded/1e6:.1f} MB           ")
-    return downloaded
+    """支持断点续传的流式下载。
+
+    超长视频的CDN会在传输中途掐断连接（单次连接约十几~几十MB），
+    这里捕获断流后用 Range 头从已下载位置继续，直到文件完整。
+    """
+    attempt = 0
+    total = expected
+    while True:
+        attempt += 1
+        pos = os.path.getsize(out_path) if os.path.exists(out_path) else 0
+        # 已经下载完整则直接结束
+        if total and pos >= total:
+            print(f"\r  完成 {pos/1e6:.1f} MB / {total/1e6:.1f} MB (100%)      ")
+            return pos
+        headers = {"User-Agent": MOBILE_UA, "Referer": REFERER,
+                   "Accept-Encoding": "identity"}
+        if pos:
+            headers["Range"] = f"bytes={pos}-"
+        req = urllib.request.Request(url, headers=headers)
+        try:
+            resp = opener.open(req, timeout=READ_TIMEOUT)
+        except urllib.error.HTTPError as e:
+            if e.code in (403, 404, 410, 416):
+                raise RuntimeError(f"服务器拒绝下载 (HTTP {e.code})") from e
+            if attempt >= MAX_ATTEMPTS:
+                raise
+            time.sleep(min(2 ** min(attempt, 4), 30))
+            continue
+        except OSError:
+            if attempt >= MAX_ATTEMPTS:
+                raise
+            time.sleep(min(2 ** min(attempt, 4), 30))
+            continue
+        with resp:
+            status = getattr(resp, "status", 200)
+            # 服务器忽略Range返回200时，截断文件从头再来
+            if pos and status == 200:
+                pos = 0
+                with open(out_path, "r+b") as f0:
+                    f0.truncate(0)
+            # 确定总大小
+            cr = resp.headers.get("Content-Range", "")
+            m = re.search(r"/(\d+)\s*$", cr)
+            if m:
+                total = int(m.group(1))
+            elif resp.headers.get("Content-Length"):
+                total = pos + int(resp.headers["Content-Length"])
+            mode = "ab" if pos else "wb"
+            with open(out_path, mode) as f:
+                chunk = 1024 * 256
+                last_print = 0.0
+                try:
+                    while True:
+                        data = resp.read(chunk)
+                        if not data:
+                            break
+                        f.write(data)
+                        pos += len(data)
+                        now = time.time()
+                        if now - last_print > 3 and total:
+                            print(f"\r  下载中 {pos/1e6:.1f} MB / {total/1e6:.1f} MB "
+                                  f"({pos*100//total}%)", end="", flush=True)
+                            last_print = now
+                except (OSError, http.client.HTTPException):
+                    pass  # 中途断流，外层循环续传
+        # 完整性判断
+        if total is None:
+            print(f"\r  完成 {pos/1e6:.1f} MB           ")
+            return pos
+        if pos >= total:
+            print(f"\r  完成 {pos/1e6:.1f} MB / {total/1e6:.1f} MB (100%)      ")
+            return pos
+        if attempt >= MAX_ATTEMPTS:
+            raise RuntimeError(
+                f"下载不完整: {pos/1e6:.1f}/{total/1e6:.1f} MB，"
+                f"已重试 {attempt} 次仍被服务器掐断")
+        time.sleep(1)
 
 
 SHARE_TEXT_URL_RE = re.compile(
@@ -304,7 +361,10 @@ def main():
     print(f"      视频ID: {info.get('video_uri') or info.get('video_id') or '?'}")
     dur = info.get("duration")
     if dur:
-        print(f"      时长:   {int(dur)//60}分{int(dur)%60}秒")
+        d = int(dur)
+        if d > 86400:  # 部分页面duration以毫秒上报（如超长视频）
+            d //= 1000
+        print(f"      时长:   {d//60}分{d%60}秒")
 
     if args.info:
         print(f"      播放地址: {info['play_url']}")
